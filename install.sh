@@ -55,7 +55,7 @@ else
   UV_TOOL_BIN_DIR="$BIN" uv tool install --quiet --python "$PYTHON" flights
 fi
 
-say "instalando o busca-voo em $BIN…"
+say "instalando o busca-voo em ${BIN}…" # com chaves: o bash 3.2 do macOS lê "$BIN…" como parte do nome
 mkdir -p "$BIN"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
