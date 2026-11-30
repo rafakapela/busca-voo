@@ -72,7 +72,7 @@ EXAMPLES = """exemplos:
   busca-voo TPA CNF 2026-12-01 2026-12-31 --order price
   busca-voo MCO,TPA CNF 2026-12-10 2026-12-20         (vários aeroportos: aparece a coluna Rota)
   busca-voo CNF LIS 2027-03-01 2027-03-15 --max-hours 0   (sem limite de duração)
-  busca-voo CNF LIS 2027-03-01 --class ECONOMY"""
+  busca-voo CNF LIS 2027-03-01 --class BUSINESS        (executiva; o padrão é econômica)"""
 WEEKDAYS = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
 AIRLINES = {  # IATA code -> short name; any other carrier shows as its code
     "AD": "Azul",
@@ -230,8 +230,8 @@ def parse_args() -> argparse.Namespace:
         dest="cabin",
         type=str.upper,
         choices=list(CABINS),
-        default="BUSINESS",
-        help="classe (padrão: BUSINESS)",
+        default="ECONOMY",
+        help="classe (padrão: ECONOMY)",
     )
     parser.add_argument(
         "--max-hours",

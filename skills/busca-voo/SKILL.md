@@ -26,9 +26,9 @@ busca-voo ORIGIN DESTINATION START [END] --class CLASS --max-hours N --currency 
 
 - **Places.** IATA codes. A city with several airports takes a comma list (`GRU,CGH,VCP`). Common ones: Confins / Belo Horizonte `CNF` · São Paulo `GRU` (also `CGH`, `VCP`) · Rio `GIG` (`SDU`) · Brasília `BSB` · Salvador `SSA` · Recife `REC` · Fortaleza `FOR` · Porto Alegre `POA` · Curitiba `CWB` · Orlando `MCO` · Miami `MIA` · Fort Lauderdale `FLL` · Tampa `TPA` · New York `JFK,EWR,LGA` · Lisbon `LIS` · Porto `OPO` · Madrid `MAD` · Barcelona `BCN` · Paris `CDG,ORY` · London `LHR,LGW,STN` · Rome `FCO` · Buenos Aires `EZE` · Santiago `SCL` · Bogotá `BOG` · Panama City `PTY` · Mexico City `MEX`. For anything else run `fli airports <name in English>` (`lisbon`, not `lisboa`) and check the country in the answer. If a name is ambiguous, ask.
 - **Dates.** `YYYY-MM` is a whole month, `YYYY-MM-DD` one day; two dates make a range, and months and days can be mixed. At most 93 dates per command (about 3 months). Use today's date from the conversation (or `date +%F`) to resolve "next month" or "in December". If the user gives no timing, scan the next 3 months starting next month (`START` = next month, `END` = two months after it) and say which range you used.
-- **Class.** Always pass `--class` yourself, because the tool's default is `BUSINESS`: `ECONOMY` unless the user asks for business ("executiva"), `PREMIUM_ECONOMY` or `FIRST`.
+- **Class.** The default is economy. Pass `--class` explicitly anyway, so the answer always matches what you tell the user: `ECONOMY` unless they ask for business ("executiva" → `BUSINESS`), premium economy (`PREMIUM_ECONOMY`) or first class (`FIRST`).
 - **Flight time.** `--max-hours 0` (no cap) unless the user states a limit: "até 12 horas" is `--max-hours 12`, which means strictly under 12 hours. Cheap fares often come with long layovers, so always show the duration.
-- **Currency.** `--currency BRL` when the user talks about reais, `EUR` for euros, otherwise `USD`.
+- **Currency.** `USD` unless the user names a currency: reais or R$ → `--currency BRL`, euros → `--currency EUR`. Do not guess it from the language of the question.
 - **Output.** Always `--export json`.
 
 ## 3. Run it and read the result

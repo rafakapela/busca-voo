@@ -5,24 +5,24 @@ Find the **cheapest day to fly** between two airports by scanning a **whole mont
 It is a command-line tool built on [fli](https://github.com/punitarani/fli): for every date it keeps the cheapest itinerary under your limit and shows its price, duration, stops and airline. If you use [Claude Code](https://claude.com/claude-code), it also installs a skill, so you can just **ask Claude** ("how much is a cheap flight from Confins to Orlando?") and let it run the searches for you.
 
 ```
-$ busca-voo GRU LIS 2027-03-01 2027-03-07
+$ busca-voo CNF MCO 2027-02-01 2027-02-07
 
-                     GRU → LIS · executiva · abaixo de 16h
-╭────────────┬─────┬───────┬────────────┬─────────┬─────────┬─────────────────╮
-│ Data       │ Dia │ Preço │            │ Duração │ Escalas │ Companhia       │
-├────────────┼─────┼───────┼────────────┼─────────┼─────────┼─────────────────┤
-│ 2027-03-01 │ seg │ 1.538 │ █████████  │    9h25 │ direto  │ LATAM           │
-│ 2027-03-02 │ ter │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
-│ 2027-03-03 │ qua │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
-│ 2027-03-04 │ qui │ 1.798 │ ██████████ │    9h25 │ direto  │ LATAM           │
-│ 2027-03-05 │ sex │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
-│ 2027-03-06 │ sáb │ 1.552 │ █████████  │   14h10 │ 1 · FOR │ LATAM           │
-│ 2027-03-07 │ dom │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
-╰────────────┴─────┴───────┴────────────┴─────────┴─────────┴─────────────────╯
-                     7 de 7 datas · menor 1.350 USD · 1.0s
+                  CNF → MCO · econômica · abaixo de 16h
+╭────────────┬─────┬───────┬────────────┬─────────┬─────────┬───────────╮
+│ Data       │ Dia │ Preço │            │ Duração │ Escalas │ Companhia │
+├────────────┼─────┼───────┼────────────┼─────────┼─────────┼───────────┤
+│ 2027-02-01 │ seg │   598 │ ████████   │    9h05 │ direto  │ Azul      │
+│ 2027-02-02 │ ter │   626 │ ████████   │   14h15 │ 1 · CGH │ LATAM     │
+│ 2027-02-03 │ qua │   513 │ ███████    │   14h25 │ 1 · GRU │ LATAM     │
+│ 2027-02-04 │ qui │   598 │ ████████   │    9h05 │ direto  │ Azul      │
+│ 2027-02-05 │ sex │   762 │ ██████████ │   12h05 │ 1 · VCP │ Azul      │
+│ 2027-02-06 │ sáb │   735 │ ██████████ │   12h05 │ 1 · VCP │ Azul      │
+│ 2027-02-07 │ dom │   548 │ ███████    │    9h05 │ direto  │ Azul      │
+╰────────────┴─────┴───────┴────────────┴─────────┴─────────┴───────────╯
+                   7 de 7 datas · menor 513 USD · 2.9s
 ```
 
-> **The interface is in Portuguese.** In the table: *Data* = date, *Dia* = weekday, *Preço* = price, *Duração* = duration, *Escalas* = stops (`direto` = nonstop, `1 · CMN` = one stop in Casablanca), *Companhia* = airline, *executiva* = business class, *abaixo de 16h* = under 16 hours.
+> **The interface is in Portuguese.** In the table: *Data* = date, *Dia* = weekday, *Preço* = price, *Duração* = duration, *Escalas* = stops (`direto` = nonstop, `1 · CMN` = one stop in Casablanca), *Companhia* = airline, *econômica* = economy class (*executiva* = business class), *abaixo de 16h* = under 16 hours.
 
 In the terminal the lowest price is shown in bold green and a little airplane animation runs while it searches. With `--export html` you get a calendar page, one color per price, with a **Reservar no Google Flights** (book on Google Flights) button for the day you pick.
 
@@ -94,7 +94,7 @@ busca-voo GRU LIS 2027-03-10 2027-03-20         # a date range
 busca-voo GRU LIS 2027-03-20 2027-04            # from March 20 to the end of April
 busca-voo GIG,GRU LIS 2027-03                   # several departure airports (adds a route column)
 busca-voo GRU LIS 2027-03 --order price         # cheapest first
-busca-voo GRU LIS 2027-03 --class ECONOMY       # another cabin
+busca-voo GRU LIS 2027-03 --class BUSINESS      # business class (the default is economy)
 busca-voo GRU LIS 2027-03 --max-hours 0         # no duration cap
 busca-voo GRU LIS 2027-03 --export html         # booking-link page, opens in your browser
 ```
@@ -103,7 +103,7 @@ busca-voo GRU LIS 2027-03 --export html         # booking-link page, opens in yo
 |---|---|
 | `ORIGIN DESTINATION` | IATA (or ICAO) codes. Several per side, comma separated: `GIG,GRU`. Don't know the code? `fli airports lisbon` (names are in English) |
 | `START [END]` | `YYYY-MM-DD` or `YYYY-MM` (the whole month). You can mix them, in any order. Days already in the past are skipped. At most 93 dates per search |
-| `--class` | `BUSINESS` (default), `ECONOMY`, `PREMIUM_ECONOMY` or `FIRST` |
+| `--class` | `ECONOMY` (default), `PREMIUM_ECONOMY`, `BUSINESS` or `FIRST` |
 | `--max-hours` | Maximum total duration, **exclusive**: 16 means up to 15h59. `0` removes the cap (default: 16) |
 | `--currency` | Price currency (default: `USD`) |
 | `--order` | `date` (default) or `price` |
