@@ -8,6 +8,7 @@
     busca-voo volta 2026-12-01 2026-12-31                  # shortcut: MCO -> CNF
     busca-voo cnf mco 2026-12                              # a whole month (AAAA-MM)
     busca-voo cnf mco 2026-12 --export html                # page with booking links, opened in Chrome
+    busca-voo cnf mco 2026-12 --export json                # the results as JSON on stdout (scripts, Claude)
     busca-voo TPA CNF 2026-12-01 2026-12-31 --order price  # any route
     busca-voo MCO,TPA CNF 2026-12-10 2026-12-20            # several airports per side
     busca-voo CNF LIS 2027-03-01 2027-03-15 --max-hours 0  # no duration cap
@@ -66,6 +67,7 @@ HTML_HEAD = (
 EXAMPLES = """exemplos:
   busca-voo cnf mco 2026-12                            (o mês inteiro: AAAA-MM)
   busca-voo cnf mco 2026-12 --export html              (página com links de reserva, abre no Chrome)
+  busca-voo cnf mco 2026-12 --export json              (resultados em JSON, para scripts e para o Claude)
   busca-voo volta 2026-12-01 2026-12-31
   busca-voo TPA CNF 2026-12-01 2026-12-31 --order price
   busca-voo MCO,TPA CNF 2026-12-10 2026-12-20         (vários aeroportos: aparece a coluna Rota)
@@ -243,9 +245,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--export",
-        choices=list(EXPORTERS),
-        help="salva o resultado num arquivo: html gera uma página com o link de reserva do "
-        "Google Flights em cada data e abre no Chrome",
+        choices=EXPORT_FORMATS,
+        help="html = página com o link de reserva do Google Flights em cada data, aberta no "
+        "navegador; json = imprime os resultados em JSON, sem tabela (para scripts e para o Claude)",
     )
     args = parser.parse_args()
     try:
@@ -400,13 +402,12 @@ def render_table(
     return table
 
 
-def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace) -> dict:
-    """One date as the HTML page needs it, with the Google Flights links to book it."""
+def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace, links: bool = True) -> dict:
+    """One date as the HTML page and the JSON output need it; `links` adds the Google Flights URLs to book it."""
     flight = fare.flight
     departure, arrival = endpoints(flight)
     leaves, lands = flight.legs[0].departure_datetime, flight.legs[-1].arrival_datetime
-    search = f"Flights from {departure} to {arrival} on {fare.day.isoformat()} one way {CABIN_QUERY[args.cabin]}"
-    return {
+    row = {
         "date": fare.day.isoformat(),
         "weekday": WEEKDAYS[fare.day.weekday()],
         "price": round(flight.price),
@@ -420,14 +421,42 @@ def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace) -> dic
         "dep": leaves.strftime("%H:%M"),
         "arr": lands.strftime("%H:%M"),
         "arr_plus": (lands.date() - leaves.date()).days,
-        "booking_url": client.build_flight_booking_url(
+    }
+    if links:
+        search = f"Flights from {departure} to {arrival} on {fare.day.isoformat()} one way {CABIN_QUERY[args.cabin]}"
+        row["booking_url"] = client.build_flight_booking_url(
             flight,
             currency=args.currency,
             seat_type=SeatType[args.cabin],
             passenger_info=PassengerInfo(adults=1),
-        ),
-        "search_url": f"https://www.google.com/travel/flights?q={quote(search)}&curr={args.currency.upper()}",
+        )
+        row["search_url"] = f"https://www.google.com/travel/flights?q={quote(search)}&curr={args.currency.upper()}"
+    return row
+
+
+def results_data(
+    fares: list[Fare], days: list[date], failed: dict[date, BaseException], args: argparse.Namespace, compact: bool
+) -> dict:
+    """The results as plain data. The HTML page gets a booking link on every date; the compact form (JSON
+    output, read by scripts and by Claude) leaves the links off the list and keeps them on the 5 cheapest only."""
+    client = SearchFlights()
+    data = {
+        "origins": [a.name.lstrip("_") for a in args.origins],
+        "destinations": [a.name.lstrip("_") for a in args.destinations],
+        "cabin": CABINS[args.cabin],
+        "limit": limit_text(args),
+        "currency": args.currency.upper(),
+        "generated": datetime.now().strftime("%d/%m/%Y %H:%M"),
+        "first": days[0].isoformat(),
+        "last": days[-1].isoformat(),
+        "total_days": len(days),
+        "failed": [day.isoformat() for day in sorted(failed)],
+        "fares": [fare_row(fare, client, args, links=not compact) for fare in sorted(fares, key=lambda f: f.day)],
     }
+    if compact:
+        cheapest = sorted(fares, key=lambda f: (f.flight.price, f.flight.duration, f.day))[:5]
+        data["cheapest"] = [fare_row(fare, client, args) for fare in cheapest]
+    return data
 
 
 def open_page(path: Path) -> None:
@@ -443,20 +472,7 @@ def export_html(
     fares: list[Fare], days: list[date], failed: dict[date, BaseException], args: argparse.Namespace
 ) -> Path:
     """Write the results as one self-contained page and open it in the browser."""
-    client = SearchFlights()
-    data = {
-        "origins": [a.name.lstrip("_") for a in args.origins],
-        "destinations": [a.name.lstrip("_") for a in args.destinations],
-        "cabin": CABINS[args.cabin],
-        "limit": limit_text(args),
-        "currency": args.currency.upper(),
-        "generated": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        "first": days[0].isoformat(),
-        "last": days[-1].isoformat(),
-        "total_days": len(days),
-        "failed": [day.isoformat() for day in sorted(failed)],
-        "fares": [fare_row(fare, client, args) for fare in sorted(fares, key=lambda f: f.day)],
-    }
+    data = results_data(fares, days, failed, args, compact=False)
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     name = f"{codes(args.origins)}-{codes(args.destinations)}_{days[0]}_{days[-1]}_{args.cabin.lower()}.html"
@@ -466,7 +482,7 @@ def export_html(
     return path
 
 
-EXPORTERS = {"html": export_html}
+EXPORT_FORMATS = ("html", "json")
 
 
 def main() -> None:
@@ -487,6 +503,10 @@ def main() -> None:
             sys.exit(f"erro: {len(failed)} datas falharam, por exemplo: {next(iter(failed.values()))}")
         sys.exit(f"{route}: nenhum voo {limit_text(args)} nessas datas")
 
+    if args.export == "json":  # data only on stdout: no table, no extra lines
+        print(json.dumps(results_data(fares, days, failed, args, compact=True), ensure_ascii=False, indent=1))
+        return
+
     fares.sort(key=lambda f: (f.flight.price, f.day) if args.order == "price" else f.day)
     out.print(render_table(fares, len(days), args, elapsed, out.width))
 
@@ -500,9 +520,8 @@ def main() -> None:
     if failed:
         names = ", ".join(f"{day:%Y-%m-%d}" for day in sorted(failed))
         out.print(f"sem resposta do Google em {names}: rode de novo", style="yellow", highlight=False)
-    if args.export:
-        path = EXPORTERS[args.export](fares, days, failed, args)
-        out.print(f"{args.export}: {path}", style="dim", highlight=False)
+    if args.export == "html":
+        out.print(f"html: {export_html(fares, days, failed, args)}", style="dim", highlight=False)
 
 
 # Page written by --export html (design "Calendário"); __DATA__ becomes the results as JSON.

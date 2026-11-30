@@ -2,7 +2,7 @@
 
 Find the **cheapest day to fly** between two airports by scanning a **whole month at once** on Google Flights, keep only flights **under a total-duration cap**, and open a page with a **Google Flights booking link** for each date.
 
-It is a command-line tool built on [fli](https://github.com/punitarani/fli): for every date it keeps the cheapest itinerary under your limit and shows its price, duration, stops and airline.
+It is a command-line tool built on [fli](https://github.com/punitarani/fli): for every date it keeps the cheapest itinerary under your limit and shows its price, duration, stops and airline. If you use [Claude Code](https://claude.com/claude-code), it also installs a skill, so you can just **ask Claude** ("how much is a cheap flight from Confins to Orlando?") and let it run the searches for you.
 
 ```
 $ busca-voo GRU LIS 2027-03-01 2027-03-07
@@ -40,7 +40,8 @@ No `sudo`. Run it again whenever you want to update. The installer:
 2. installs [fli](https://github.com/punitarani/fli), the library that queries Google Flights (`uv tool install flights`);
 3. puts the `busca-voo` command in `~/.local/bin`;
 4. if `~/.local/bin` is not on your `PATH` yet, adds it to your shell startup files (set `BUSCA_VOO_NO_MODIFY_PATH=1` to leave them alone);
-5. prepares the script's environment, so your first search is fast.
+5. if [Claude Code](https://claude.com/claude-code) is installed, adds the [Claude Code skill](#ask-claude) (set `BUSCA_VOO_NO_SKILL=1` to skip it);
+6. prepares the script's environment, so your first search is fast.
 
 When it finishes, open a new terminal and run `busca-voo --help`.
 
@@ -52,7 +53,7 @@ less install.sh      # under 90 lines
 bash install.sh
 ```
 
-Optional installer variables: `BUSCA_VOO_REF` (tag or branch, default `main`), `BUSCA_VOO_BIN` (where the commands go, default `~/.local/bin`) and `BUSCA_VOO_NO_MODIFY_PATH=1`.
+Optional installer variables: `BUSCA_VOO_REF` (tag or branch, default `main`), `BUSCA_VOO_BIN` (where the commands go, default `~/.local/bin`), `BUSCA_VOO_NO_MODIFY_PATH=1` and `BUSCA_VOO_NO_SKILL=1`.
 
 ### Manual step by step
 
@@ -71,6 +72,10 @@ chmod +x ~/.local/bin/busca-voo
 
 # 4. only if ~/.local/bin is not on your PATH
 uv tool update-shell
+
+# 5. optional, only if you use Claude Code: the skill
+mkdir -p ~/.claude/skills/busca-voo
+curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/skills/busca-voo/SKILL.md -o ~/.claude/skills/busca-voo/SKILL.md
 
 busca-voo --help
 ```
@@ -103,12 +108,25 @@ busca-voo GRU LIS 2027-03 --export html         # booking-link page, opens in yo
 | `--currency` | Price currency (default: `USD`) |
 | `--order` | `date` (default) or `price` |
 | `--export html` | Writes a page and opens it in your browser (Chrome when available, otherwise the default one) |
+| `--export json` | Prints the results as JSON instead of the table: every date, plus booking links for the 5 cheapest. Meant for scripts and for Claude |
 
 `ida` ("outbound") and `volta` ("return") are shortcuts for the author's own routes (`CNF→MCO` and `MCO→CNF`). Replace them with yours at the top of the script (see [Customize](#customize)).
 
 ### The HTML page
 
 `--export html` writes a single self-contained file (no network, no dependencies) to `~/.cache/busca-voo/` (repeating the same search overwrites it) and opens it. It is a calendar: each day is colored by its price, the selected day shows times, stops, airline and flight numbers, and the **Reservar no Google Flights** button opens the Google Flights booking page with that exact flight already selected. There is also a link to see every flight of that day.
+
+## Ask Claude
+
+If you use [Claude Code](https://claude.com/claude-code), the installer adds a skill to `~/.claude/skills/busca-voo/` (or to `$CLAUDE_CONFIG_DIR` if you set it). Then just ask, in any language:
+
+- *"Quanto tem passagem barata saindo de Confins até Orlando?"*
+- *"What's the cheapest month to fly from London to Lisbon in business class?"*
+- *"Passagem de GRU para Lisboa em março, até 12 horas de viagem, em reais"*
+
+Claude turns the question into a `busca-voo` command (airport codes, months, cabin, duration cap, currency), reads the results as JSON (`--export json`) and answers with the cheapest dates, durations, stops, airlines and Google Flights booking links, plus what to look at next.
+
+The skill is a single file, [`skills/busca-voo/SKILL.md`](skills/busca-voo/SKILL.md). It only lets Claude run `busca-voo` and `fli airports`, it asks before installing anything, and it opens the browser calendar only when you ask for it. If Claude Code is not installed when you run the installer, nothing is added; install Claude Code and run the installer again. The uninstall command removes the skill too.
 
 ## How it works
 
@@ -141,6 +159,8 @@ Uninstall:
 curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/install.sh | bash -s -- --uninstall
 uv tool uninstall flights      # optional: also removes fli
 ```
+
+The first command removes `busca-voo`, its cache and its Claude Code skill (only if it is this project's skill).
 
 ## Troubleshooting
 
