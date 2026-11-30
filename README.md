@@ -1,0 +1,160 @@
+# busca-voo
+
+Find the **cheapest day to fly** between two airports by scanning a **whole month at once** on Google Flights, keep only flights **under a total-duration cap**, and open a page with a **Google Flights booking link** for each date.
+
+It is a command-line tool built on [fli](https://github.com/punitarani/fli): for every date it keeps the cheapest itinerary under your limit and shows its price, duration, stops and airline.
+
+```
+$ busca-voo GRU LIS 2027-03-01 2027-03-07
+
+                     GRU → LIS · executiva · abaixo de 16h
+╭────────────┬─────┬───────┬────────────┬─────────┬─────────┬─────────────────╮
+│ Data       │ Dia │ Preço │            │ Duração │ Escalas │ Companhia       │
+├────────────┼─────┼───────┼────────────┼─────────┼─────────┼─────────────────┤
+│ 2027-03-01 │ seg │ 1.538 │ █████████  │    9h25 │ direto  │ LATAM           │
+│ 2027-03-02 │ ter │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
+│ 2027-03-03 │ qua │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
+│ 2027-03-04 │ qui │ 1.798 │ ██████████ │    9h25 │ direto  │ LATAM           │
+│ 2027-03-05 │ sex │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
+│ 2027-03-06 │ sáb │ 1.552 │ █████████  │   14h10 │ 1 · FOR │ LATAM           │
+│ 2027-03-07 │ dom │ 1.350 │ ████████   │   13h30 │ 1 · CMN │ Royal Air Maroc │
+╰────────────┴─────┴───────┴────────────┴─────────┴─────────┴─────────────────╯
+                     7 de 7 datas · menor 1.350 USD · 1.0s
+```
+
+> **The interface is in Portuguese.** In the table: *Data* = date, *Dia* = weekday, *Preço* = price, *Duração* = duration, *Escalas* = stops (`direto` = nonstop, `1 · CMN` = one stop in Casablanca), *Companhia* = airline, *executiva* = business class, *abaixo de 16h* = under 16 hours.
+
+In the terminal the lowest price is shown in bold green and a little airplane animation runs while it searches. With `--export html` you get a calendar page, one color per price, with a **Reservar no Google Flights** (book on Google Flights) button for the day you pick.
+
+## Install
+
+One command, on macOS or Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/install.sh | bash
+```
+
+No `sudo`. Run it again whenever you want to update. The installer:
+
+1. installs [uv](https://docs.astral.sh/uv/) if you don't have it (uv manages Python for you, so you don't need to install anything else);
+2. installs [fli](https://github.com/punitarani/fli), the library that queries Google Flights (`uv tool install flights`);
+3. puts the `busca-voo` command in `~/.local/bin`;
+4. if `~/.local/bin` is not on your `PATH` yet, adds it to your shell startup files (set `BUSCA_VOO_NO_MODIFY_PATH=1` to leave them alone);
+5. prepares the script's environment, so your first search is fast.
+
+When it finishes, open a new terminal and run `busca-voo --help`.
+
+**Prefer to read it before running it?**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/install.sh -o install.sh
+less install.sh      # under 90 lines
+bash install.sh
+```
+
+Optional installer variables: `BUSCA_VOO_REF` (tag or branch, default `main`), `BUSCA_VOO_BIN` (where the commands go, default `~/.local/bin`) and `BUSCA_VOO_NO_MODIFY_PATH=1`.
+
+### Manual step by step
+
+This is exactly what the installer does:
+
+```bash
+# 1. uv (or: brew install uv)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. fli
+uv tool install --python 3.13 flights
+
+# 3. the script (it declares its own dependencies, uv installs them on the first run)
+curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/busca-voo.py -o ~/.local/bin/busca-voo
+chmod +x ~/.local/bin/busca-voo
+
+# 4. only if ~/.local/bin is not on your PATH
+uv tool update-shell
+
+busca-voo --help
+```
+
+Tested on macOS 27 and Ubuntu 24.04, both arm64, starting from a machine with neither `uv` nor `fli`.
+
+## Usage
+
+```
+busca-voo (ida | volta | ORIGIN DESTINATION) START [END] [options]
+```
+
+```bash
+busca-voo GRU LIS 2027-03                       # the whole month (YYYY-MM)
+busca-voo GRU LIS 2027-03-10 2027-03-20         # a date range
+busca-voo GRU LIS 2027-03-20 2027-04            # from March 20 to the end of April
+busca-voo GIG,GRU LIS 2027-03                   # several departure airports (adds a route column)
+busca-voo GRU LIS 2027-03 --order price         # cheapest first
+busca-voo GRU LIS 2027-03 --class ECONOMY       # another cabin
+busca-voo GRU LIS 2027-03 --max-hours 0         # no duration cap
+busca-voo GRU LIS 2027-03 --export html         # booking-link page, opens in your browser
+```
+
+| Argument | What it is |
+|---|---|
+| `ORIGIN DESTINATION` | IATA (or ICAO) codes. Several per side, comma separated: `GIG,GRU`. Don't know the code? `fli airports lisbon` (names are in English) |
+| `START [END]` | `YYYY-MM-DD` or `YYYY-MM` (the whole month). You can mix them, in any order. Days already in the past are skipped. At most 93 dates per search |
+| `--class` | `BUSINESS` (default), `ECONOMY`, `PREMIUM_ECONOMY` or `FIRST` |
+| `--max-hours` | Maximum total duration, **exclusive**: 16 means up to 15h59. `0` removes the cap (default: 16) |
+| `--currency` | Price currency (default: `USD`) |
+| `--order` | `date` (default) or `price` |
+| `--export html` | Writes a page and opens it in your browser (Chrome when available, otherwise the default one) |
+
+`ida` ("outbound") and `volta` ("return") are shortcuts for the author's own routes (`CNF→MCO` and `MCO→CNF`). Replace them with yours at the top of the script (see [Customize](#customize)).
+
+### The HTML page
+
+`--export html` writes a single self-contained file (no network, no dependencies) to `~/.cache/busca-voo/` (repeating the same search overwrites it) and opens it. It is a calendar: each day is colored by its price, the selected day shows times, stops, airline and flight numbers, and the **Reservar no Google Flights** button opens the Google Flights booking page with that exact flight already selected. There is also a link to see every flight of that day.
+
+## How it works
+
+`fli dates` only returns the price of each date and has no duration filter. `busca-voo` searches **every date** (one Google Flights page per date, in parallel, about 10 per second, so a month takes around 3 seconds), drops the itineraries over your hour cap and keeps the cheapest one of each day (on a tie, the shortest). That is what makes it possible to show the duration, stops, airline and the link to the exact flight.
+
+## Limitations
+
+- **Unofficial.** fli reads Google Flights' results page. If Google changes it, this can break until fli is updated (`uv tool upgrade flights`). This project is not affiliated with Google; use it sparingly and for personal use.
+- **Google only shows part of the flights** (somewhere between 20 and 45 itineraries per date). "Cheapest under 16h" is the cheapest among the ones that came back, and prices move during the day. Always confirm on the booking page.
+- **One-way, 1 adult only.** No round trips and no children.
+- The interface is in Portuguese.
+
+## Customize
+
+Everything is in a single file, [`busca-voo.py`](busca-voo.py):
+
+- **The `ida` / `volta` shortcuts:** the `ALIASES` dictionary at the top.
+- **Airline names:** the `AIRLINES` dictionary (IATA code → name). Carriers that are not in it are shown by their code.
+- **The look of the HTML page:** the `HTML_TEMPLATE` constant at the end of the file.
+
+To run from a clone: `git clone https://github.com/rafakapela/busca-voo && ./busca-voo/busca-voo.py --help`.
+
+## Update and uninstall
+
+Update: run the install command again.
+
+Uninstall:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rafakapela/busca-voo/main/install.sh | bash -s -- --uninstall
+uv tool uninstall flights      # optional: also removes fli
+```
+
+## Troubleshooting
+
+| Symptom | What to do |
+|---|---|
+| `busca-voo: command not found` | Open a new terminal, or run `export PATH="$HOME/.local/bin:$PATH"` |
+| `nenhum voo abaixo de 16h` (no flight under 16h) | Raise `--max-hours`, use `--max-hours 0`, or check the route and the cabin |
+| `sem resposta do Google em ...` (no answer from Google for these dates) | One-off failure: run it again. If it keeps happening, wait a bit and run `uv tool upgrade flights` |
+| Google asks for verification ("Verifying") | Stop for a while; many searches in a row can be rate limited |
+
+## Credits
+
+Built on [fli](https://github.com/punitarani/fli) by Punit Arani (MIT) and [rich](https://github.com/Textualize/rich).
+
+## License
+
+[MIT](LICENSE)
