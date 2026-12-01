@@ -12,10 +12,15 @@
     busca-voo TPA CNF 2026-12-01 2026-12-31 --order price  # any route
     busca-voo MCO,TPA CNF 2026-12-10 2026-12-20            # several airports per side
     busca-voo CNF LIS 2027-03-01 2027-03-15 --max-hours 0  # no duration cap
+    busca-voo CNF MCO 2027-01-10 --return 2027-01-20       # round trip on two exact dates
+    busca-voo CNF MCO 2027-01 --return 10                  # 10-day round trips leaving any day of January
+    busca-voo CNF MCO 2027-01 --adults 2 --children 1      # total price for the whole party
 
 `fli dates` has no max-duration flag and only returns prices, so each date is searched with
 SearchFlights (one Google page per date, the same cost as `fli dates`) and the cheapest
 itinerary under the cap is kept, which also gives its duration, stops and airline.
+A round trip costs 1 + RETURN_OPTIONS pages per date: the outbound flights (each priced as
+the cheapest round trip that starts with it), then the return flights of the cheapest ones.
 Dependencies come from the inline metadata above, not from `uv tool install`.
 The animation goes to stderr and only shows on a terminal; the table goes to stdout.
 """
@@ -23,6 +28,7 @@ The animation goes to stderr and only shows on a terminal; the table goes to std
 import argparse
 import calendar
 import json
+import logging
 import os
 import re
 import signal
@@ -36,15 +42,29 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote
 
-from fli.core import build_date_search_segments, resolve_airports
+from fli.core import resolve_airports
 from fli.core.parsers import ParseError
-from fli.models import Airport, FlightResult, FlightSearchFilters, PassengerInfo, SeatType
+from fli.models import (
+    Airport,
+    FlightResult,
+    FlightSearchFilters,
+    FlightSegment,
+    PassengerInfo,
+    SeatType,
+    SortBy,
+    TripType,
+)
 from fli.search import SearchFlights
 from rich import box
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.live import Live
 from rich.table import Table
 from rich.text import Text
+
+try:  # the search page's own token, so "all flights of the day" keeps the cabin, return and passengers
+    from fli.search._tfs import build_tfs
+except ImportError:  # private in fli: if a later version moves it, that link falls back to a text search
+    build_tfs = None
 
 ALIASES = {"ida": ("CNF", "MCO"), "volta": ("MCO", "CNF")}  # shortcuts for the routes searched most
 CABINS = {
@@ -72,7 +92,14 @@ EXAMPLES = """exemplos:
   busca-voo TPA CNF 2026-12-01 2026-12-31 --order price
   busca-voo MCO,TPA CNF 2026-12-10 2026-12-20         (vários aeroportos: aparece a coluna Rota)
   busca-voo CNF LIS 2027-03-01 2027-03-15 --max-hours 0   (sem limite de duração)
-  busca-voo CNF LIS 2027-03-01 --class BUSINESS        (executiva; o padrão é econômica)"""
+  busca-voo CNF LIS 2027-03-01 --class BUSINESS        (executiva; o padrão é econômica)
+  busca-voo CNF MCO 2027-01-10 --return 2027-01-20     (ida e volta: sai dia 10, volta dia 20)
+  busca-voo CNF MCO 2027-01 --return 10                (ida e volta: cada dia de janeiro, volta 10 dias depois)
+  busca-voo CNF MCO 2027-01 --adults 2 --children 1    (preço total para 2 adultos e 1 criança)"""
+KIDS_NOTE = (  # Google prices children and infants in the browser: its page often carries few rows, or none
+    "com criança ou bebê o Google mostra menos voos (às vezes nenhum, sobretudo em ida e volta e em "
+    "executiva) e pode faltar o mais barato: compare com uma busca só de adultos, ou só de ida"
+)
 WEEKDAYS = ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")
 AIRLINES = {  # IATA code -> short name; any other carrier shows as its code
     "AD": "Azul",
@@ -116,7 +143,8 @@ AIRLINES = {  # IATA code -> short name; any other carrier shows as its code
     "SQ": "Singapore",
     "VS": "Virgin Atlantic",
 }
-MAX_DATES = 93  # one Google page per date; the library's shared limiter allows ~10 per second
+MAX_PAGES = 93  # Google pages per command; the library's shared limiter allows ~10 per second
+RETURN_OPTIONS = 2  # on a round trip, the cheapest outbound flights whose return flights are fetched (a page each)
 WORKERS = 10
 BAR_WIDTH = 10
 
@@ -137,7 +165,16 @@ SKY = (  # (pattern scrolled leftwards, columns per second), drawn above and bel
 
 class Fare(NamedTuple):
     day: date
-    flight: FlightResult
+    trip: tuple[FlightResult, ...]  # the outbound flight, then the return flight on a round trip
+
+    @property
+    def price(self) -> float:
+        """The whole trip for the whole party: on a round trip Google puts it on the return flight."""
+        return self.trip[-1].price
+
+    @property
+    def duration(self) -> int:
+        return sum(flight.duration for flight in self.trip)
 
 
 def paint(row: list, x: int, text: str, style: str) -> None:
@@ -210,6 +247,29 @@ def parse_trip(words: list[str]) -> tuple[list[Airport], list[Airport], date, da
     return origins, destinations, min(start for start, _ in periods), max(end for _, end in periods)
 
 
+def parse_return(text: str) -> int | date:
+    """`--return`: the return date (AAAA-MM-DD), or how many days after each departure."""
+    if text.isdigit() and 0 < int(text) <= 365:
+        return int(text)
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"volta inválida '{text}': use a data (AAAA-MM-DD) ou os dias depois da ida (ex.: 10)"
+        ) from None
+
+
+def parse_party(adults: int, children: int, infants: int) -> PassengerInfo:
+    """Google Flights' limits: at least 1 adult, at most 9 travellers, one lap infant per adult."""
+    if adults < 1 or children < 0 or infants < 0:
+        raise ValueError("passageiros: pelo menos 1 adulto, e nenhum número negativo")
+    if adults + children + infants > 9:
+        raise ValueError("passageiros: no máximo 9 por busca (limite do Google Flights)")
+    if infants > adults:
+        raise ValueError("passageiros: cada bebê de colo precisa de um adulto")
+    return PassengerInfo(adults=adults, children=children, infants_on_lap=infants)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="busca-voo",
@@ -239,6 +299,20 @@ def parse_args() -> argparse.Namespace:
         default=16,
         help="duração total máxima, exclusive; 0 = sem limite (padrão: 16)",
     )
+    parser.add_argument(
+        "--return",
+        dest="back",
+        type=parse_return,
+        metavar="VOLTA",
+        help="ida e volta: a data da volta (AAAA-MM-DD) ou quantos dias depois de cada ida (ex.: 10)",
+    )
+    parser.add_argument("--adults", type=int, default=1, metavar="N", help="adultos (padrão: 1)")
+    parser.add_argument(
+        "--children", type=int, default=0, metavar="N", help="crianças de 2 a 11 anos (padrão: 0)"
+    )
+    parser.add_argument(
+        "--infants", type=int, default=0, metavar="N", help="bebês de colo, menores de 2 anos (padrão: 0)"
+    )
     parser.add_argument("--currency", default="USD", help="código da moeda (padrão: USD)")
     parser.add_argument(
         "--order", choices=("date", "price"), default="date", help="ordenação (padrão: date)"
@@ -252,6 +326,7 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     try:
         args.origins, args.destinations, args.first, args.last = parse_trip(args.words)
+        args.party = parse_party(args.adults, args.children, args.infants)
     except ValueError as exc:
         parser.error(str(exc))
     return args
@@ -273,34 +348,70 @@ def limit_text(args: argparse.Namespace) -> str:
     return f"abaixo de {args.max_hours:g}h" if args.max_hours else "sem limite de duração"
 
 
+def travelers(party: PassengerInfo) -> int:
+    return party.adults + party.children + party.infants_on_lap
+
+
+def party_text(party: PassengerInfo) -> str:
+    """'1 adulto', '2 adultos e 1 criança', '2 adultos, 1 criança e 1 bebê'."""
+    counts = ((party.adults, "adulto"), (party.children, "criança"), (party.infants_on_lap, "bebê"))
+    parts = [f"{n} {word}{'s' if n > 1 else ''}" for n, word in counts if n]
+    return " e ".join([", ".join(parts[:-1]), parts[-1]]) if len(parts) > 1 else parts[0]
+
+
+def return_day(day: date, args: argparse.Namespace) -> date | None:
+    """When the round trip leaving on `day` comes back (None on a one-way search)."""
+    return day + timedelta(args.back) if isinstance(args.back, int) else args.back
+
+
 def date_range(args: argparse.Namespace) -> list[date]:
-    """Every date from first to last, skipping the ones already past."""
+    """Every departure date from first to last, skipping past ones and, on a round trip, those after its return."""
     days = [args.first + timedelta(n) for n in range((args.last - args.first).days + 1)]
     days = [day for day in days if day >= date.today()]
     if not days:
         sys.exit("erro: todas as datas já passaram")
-    if len(days) > MAX_DATES:
+    if isinstance(args.back, date):
+        days = [day for day in days if day <= args.back]
+        if not days:
+            sys.exit(f"erro: a volta ({args.back}) é antes de todas as datas de ida")
+    pages = 1 + RETURN_OPTIONS if args.back else 1
+    if len(days) > MAX_PAGES // pages:
+        cost = f"em ida e volta cada data são {pages} buscas" if args.back else "cada data é uma busca"
         sys.exit(
-            f"erro: {len(days)} datas passa do limite de {MAX_DATES} "
-            "(cada data é uma busca no Google); reduza o intervalo"
+            f"erro: {len(days)} datas passa do limite de {MAX_PAGES // pages} "
+            f"({cost} no Google); reduza o intervalo"
         )
     return days
 
 
-def cheapest_flight(day: date, args: argparse.Namespace) -> FlightResult | None:
-    """Cheapest itinerary within the duration cap on `day` (ties: the shortest)."""
-    segments, trip_type = build_date_search_segments(args.origins, args.destinations, day.isoformat())
-    filters = FlightSearchFilters(
-        trip_type=trip_type,
-        passenger_info=PassengerInfo(adults=1),
-        flight_segments=segments,
+def search_filters(day: date, args: argparse.Namespace) -> FlightSearchFilters:
+    """The Google Flights search for `day`: its outbound flights and, on a round trip, the way back."""
+    legs = [(args.origins, args.destinations, day)]
+    if back := return_day(day, args):
+        legs.append((args.destinations, args.origins, back))
+    return FlightSearchFilters(
+        trip_type=TripType.ROUND_TRIP if back else TripType.ONE_WAY,
+        passenger_info=args.party,
+        flight_segments=[
+            FlightSegment(
+                departure_airport=[[airport, 0] for airport in leaving],
+                arrival_airport=[[airport, 0] for airport in arriving],
+                travel_date=when.isoformat(),
+            )
+            for leaving, arriving, when in legs
+        ],
         seat_type=SeatType[args.cabin],
-        max_duration=int(args.max_hours * 60) - 1 if args.max_hours else None,  # strictly under
+        max_duration=int(args.max_hours * 60) - 1 if args.max_hours else None,  # strictly under, each way
+        sort_by=SortBy.CHEAPEST,  # a round trip fetches the return flights of the first RETURN_OPTIONS
     )
-    flights = SearchFlights().search(filters, currency=args.currency) or []
-    return min(
-        (f for f in flights if f.price and f.legs), key=lambda f: (f.price, f.duration), default=None
-    )
+
+
+def cheapest_trip(day: date, args: argparse.Namespace) -> Fare | None:
+    """Cheapest trip leaving on `day` within the duration cap each way (ties: the shortest)."""
+    results = SearchFlights().search(search_filters(day, args), currency=args.currency, top_n=RETURN_OPTIONS)
+    trips = (result if isinstance(result, tuple) else (result,) for result in results or [])
+    fares = [Fare(day, trip) for trip in trips if trip[-1].price and all(flight.legs for flight in trip)]
+    return min(fares, key=lambda fare: (fare.price, fare.duration), default=None)
 
 
 def sweep(
@@ -310,14 +421,14 @@ def sweep(
     fares: list[Fare] = []
     failed: dict[date, BaseException] = {}
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(cheapest_flight, day, args): day for day in days}
+        futures = {pool.submit(cheapest_trip, day, args): day for day in days}
         for future in as_completed(futures):
             day = futures[future]
             plane.done += 1
             if (error := future.exception()) is not None:
                 failed[day] = error
-            elif (flight := future.result()) is not None:
-                fares.append(Fare(day, flight))
+            elif (fare := future.result()) is not None:
+                fares.append(fare)
     return fares, failed
 
 
@@ -354,13 +465,18 @@ def airlines_text(flight: FlightResult) -> str:
     return " + ".join(airline_names(flight))
 
 
+def weekday_text(day: date) -> Text:
+    return Text(WEEKDAYS[day.weekday()], style="cyan" if day.weekday() >= 5 else "")
+
+
 def render_table(
     fares: list[Fare], total_days: int, args: argparse.Namespace, elapsed: float, width: int
 ) -> Table:
     several = len(args.origins) > 1 or len(args.destinations) > 1
+    group = travelers(args.party) > 1
     show_bar = width >= 100  # decoration only: dropped before rich has to wrap real columns
-    low = min(f.flight.price for f in fares)
-    high = max(f.flight.price for f in fares)
+    low = min(f.price for f in fares)
+    high = max(f.price for f in fares)
 
     def price_style(price: float) -> str:
         if price == low:
@@ -368,49 +484,54 @@ def render_table(
         position = (price - low) / (high - low)  # high > low here
         return "green" if position < 1 / 3 else "yellow" if position < 2 / 3 else "red"
 
+    title = [f"{codes(args.origins)} → {codes(args.destinations)}", CABINS[args.cabin], limit_text(args)]
+    if args.back:
+        title.insert(1, "ida e volta")
+    if group:
+        title.append(party_text(args.party))
     table = Table(
         box=box.ROUNDED,
-        title=f"{codes(args.origins)} → {codes(args.destinations)} · {CABINS[args.cabin]} · {limit_text(args)}",
+        title=" · ".join(title),
         title_style="bold",
         caption=f"{len(fares)} de {total_days} datas · menor {money(low)} {args.currency.upper()} · {elapsed:.1f}s",
         caption_style="dim",
     )
-    table.add_column("Data")
-    table.add_column("Dia")
+    for name in ("Ida", "Volta") if args.back else ("Data", "Dia"):
+        table.add_column(name)
     if several:
         table.add_column("Rota")
-    table.add_column("Preço", justify="right")
+    table.add_column("Total" if args.back or group else "Preço", justify="right")
     if show_bar:
         table.add_column("")
     table.add_column("Duração", justify="right")
     table.add_column("Escalas")
     table.add_column("Companhia")
     for fare in fares:
-        flight = fare.flight
-        style = price_style(flight.price)
-        cells = [
-            f"{fare.day:%Y-%m-%d}",
-            Text(WEEKDAYS[fare.day.weekday()], style="cyan" if fare.day.weekday() >= 5 else ""),
-        ]
+        style = price_style(fare.price)
+        if args.back:  # one column per direction, each with its weekday
+            days = (fare.day, return_day(fare.day, args))
+            cells = [Text.assemble(f"{day:%Y-%m-%d} ", weekday_text(day)) for day in days]
+        else:
+            cells = [f"{fare.day:%Y-%m-%d}", weekday_text(fare.day)]
         if several:
-            cells.append("→".join(endpoints(flight)))
-        cells.append(Text(money(flight.price), style=style))
+            cells.append(" / ".join("→".join(endpoints(flight)) for flight in fare.trip))
+        cells.append(Text(money(fare.price), style=style))
         if show_bar:
-            cells.append(Text("█" * max(1, round(BAR_WIDTH * flight.price / high)), style=style))
-        cells += [duration_text(flight.duration), stops_text(flight), airlines_text(flight)]
+            cells.append(Text("█" * max(1, round(BAR_WIDTH * fare.price / high)), style=style))
+        cells += [  # outbound / return
+            " / ".join(duration_text(flight.duration) for flight in fare.trip),
+            " / ".join(stops_text(flight) for flight in fare.trip),
+            " / ".join(dict.fromkeys(airlines_text(flight) for flight in fare.trip)),  # once if both agree
+        ]
         table.add_row(*cells)
     return table
 
 
-def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace, links: bool = True) -> dict:
-    """One date as the HTML page and the JSON output need it; `links` adds the Google Flights URLs to book it."""
-    flight = fare.flight
+def leg_data(flight: FlightResult) -> dict:
+    """One direction of a trip: duration, stops, airlines, flight numbers and times."""
     departure, arrival = endpoints(flight)
     leaves, lands = flight.legs[0].departure_datetime, flight.legs[-1].arrival_datetime
-    row = {
-        "date": fare.day.isoformat(),
-        "weekday": WEEKDAYS[fare.day.weekday()],
-        "price": round(flight.price),
+    return {
         "duration": flight.duration,
         "stops": flight.stops,
         "via": [leg.arrival_airport.name.lstrip("_") for leg in flight.legs[:-1]],
@@ -422,29 +543,56 @@ def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace, links:
         "arr": lands.strftime("%H:%M"),
         "arr_plus": (lands.date() - leaves.date()).days,
     }
+
+
+def search_url(fare: Fare, args: argparse.Namespace) -> str:
+    """Google Flights' results page for that date (and its return), in the same cabin and for the same party."""
+    currency = args.currency.upper()
+    if build_tfs:
+        return f"https://www.google.com/travel/flights?tfs={build_tfs(search_filters(fare.day, args))}&curr={currency}"
+    departure, arrival = endpoints(fare.trip[0])
+    back = return_day(fare.day, args)
+    search = f"Flights from {departure} to {arrival} on {fare.day} {f'through {back}' if back else 'one way'}"
+    return f"https://www.google.com/travel/flights?q={quote(f'{search} {CABIN_QUERY[args.cabin]}')}&curr={currency}"
+
+
+def fare_row(fare: Fare, client: SearchFlights, args: argparse.Namespace, links: bool = True) -> dict:
+    """One date as the HTML page and the JSON output need it; `links` adds the Google Flights URLs to book it."""
+    row = {
+        "date": fare.day.isoformat(),
+        "weekday": WEEKDAYS[fare.day.weekday()],
+        "price": round(fare.price),
+        **leg_data(fare.trip[0]),
+    }
+    if back := return_day(fare.day, args):
+        row["return"] = {"date": back.isoformat(), "weekday": WEEKDAYS[back.weekday()], **leg_data(fare.trip[1])}
     if links:
-        search = f"Flights from {departure} to {arrival} on {fare.day.isoformat()} one way {CABIN_QUERY[args.cabin]}"
         row["booking_url"] = client.build_flight_booking_url(
-            flight,
+            fare.trip,
             currency=args.currency,
             seat_type=SeatType[args.cabin],
-            passenger_info=PassengerInfo(adults=1),
+            passenger_info=args.party,
         )
-        row["search_url"] = f"https://www.google.com/travel/flights?q={quote(search)}&curr={args.currency.upper()}"
+        row["search_url"] = search_url(fare, args)
     return row
 
 
 def results_data(
     fares: list[Fare], days: list[date], failed: dict[date, BaseException], args: argparse.Namespace, compact: bool
 ) -> dict:
-    """The results as plain data. The HTML page gets a booking link on every date; the compact form (JSON
-    output, read by scripts and by Claude) leaves the links off the list and keeps them on the 5 cheapest only."""
+    """The results as plain data; each price is the whole trip for the whole party. The HTML page gets a booking
+    link on every date; the compact form (JSON output, read by scripts and by Claude) leaves the links off the
+    list and keeps them on the 5 cheapest only."""
     client = SearchFlights()
+    party = args.party
     data = {
         "origins": [a.name.lstrip("_") for a in args.origins],
         "destinations": [a.name.lstrip("_") for a in args.destinations],
+        "trip": "ida e volta" if args.back else "só ida",
         "cabin": CABINS[args.cabin],
         "limit": limit_text(args),
+        "party": party_text(party),
+        "passengers": {"adults": party.adults, "children": party.children, "infants": party.infants_on_lap},
         "currency": args.currency.upper(),
         "generated": datetime.now().strftime("%d/%m/%Y %H:%M"),
         "first": days[0].isoformat(),
@@ -454,7 +602,7 @@ def results_data(
         "fares": [fare_row(fare, client, args, links=not compact) for fare in sorted(fares, key=lambda f: f.day)],
     }
     if compact:
-        cheapest = sorted(fares, key=lambda f: (f.flight.price, f.flight.duration, f.day))[:5]
+        cheapest = sorted(fares, key=lambda f: (f.price, f.duration, f.day))[:5]
         data["cheapest"] = [fare_row(fare, client, args) for fare in cheapest]
     return data
 
@@ -475,7 +623,12 @@ def export_html(
     data = results_data(fares, days, failed, args, compact=False)
     payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    name = f"{codes(args.origins)}-{codes(args.destinations)}_{days[0]}_{days[-1]}_{args.cabin.lower()}.html"
+    tags = [args.cabin.lower()]
+    if args.back:
+        tags.append(f"volta-{args.back}")  # volta-10 (days) or volta-2027-01-20
+    if travelers(args.party) > 1:  # 2a1c0b: adults, children, lap infants
+        tags.append(f"{args.party.adults}a{args.party.children}c{args.party.infants_on_lap}b")
+    name = f"{codes(args.origins)}-{codes(args.destinations)}_{days[0]}_{days[-1]}_{'_'.join(tags)}.html"
     path = EXPORT_DIR / name.replace(",", "+")
     path.write_text(HTML_HEAD + HTML_TEMPLATE.replace("__DATA__", payload), encoding="utf-8")
     open_page(path)
@@ -485,11 +638,26 @@ def export_html(
 EXPORT_FORMATS = ("html", "json")
 
 
+def fli_command(fare: Fare, args: argparse.Namespace) -> str:
+    """The `fli flights` command that lists every flight of that date (and return), for a closer look."""
+    departure, arrival = endpoints(fare.trip[0])
+    options = {
+        "--return": return_day(fare.day, args),
+        "--passengers": args.party.adults if args.party.adults > 1 else None,
+        "--children": args.party.children or None,
+        "--infants-on-lap": args.party.infants_on_lap or None,
+    }
+    extra = "".join(f" {flag} {value}" for flag, value in options.items() if value)
+    return f"fli flights {departure} {arrival} {fare.day} --class {args.cabin}{extra}"
+
+
 def main() -> None:
     args = parse_args()
     route = f"{codes(args.origins)} → {codes(args.destinations)}"
     days = date_range(args)
     out, err = Console(), Console(stderr=True)
+    kids = args.party.children + args.party.infants_on_lap > 0
+    logging.getLogger("fli.search.flights").setLevel(logging.ERROR)  # its per-date warning: KIDS_NOTE once instead
 
     started = time.monotonic()
     plane = FlyingPlane(route, len(days))
@@ -501,22 +669,19 @@ def main() -> None:
     if not fares:
         if failed:
             sys.exit(f"erro: {len(failed)} datas falharam, por exemplo: {next(iter(failed.values()))}")
-        sys.exit(f"{route}: nenhum voo {limit_text(args)} nessas datas")
+        sys.exit(f"{route}: nenhum voo {limit_text(args)} nessas datas" + (f"; {KIDS_NOTE}" if kids else ""))
 
     if args.export == "json":  # data only on stdout: no table, no extra lines
         print(json.dumps(results_data(fares, days, failed, args, compact=True), ensure_ascii=False, indent=1))
         return
 
-    fares.sort(key=lambda f: (f.flight.price, f.day) if args.order == "price" else f.day)
+    fares.sort(key=lambda f: (f.price, f.day) if args.order == "price" else f.day)
     out.print(render_table(fares, len(days), args, elapsed, out.width))
 
-    best = min(fares, key=lambda f: (f.flight.price, f.day))
-    departure, arrival = endpoints(best.flight)
-    out.print(
-        f"detalhes: fli flights {departure} {arrival} {best.day:%Y-%m-%d} --class {args.cabin}",
-        style="dim",
-        highlight=False,
-    )
+    best = min(fares, key=lambda f: (f.price, f.day))
+    out.print(f"detalhes: {fli_command(best, args)}", style="dim", highlight=False)
+    if kids:
+        out.print(KIDS_NOTE, style="yellow", highlight=False)
     if failed:
         names = ", ".join(f"{day:%Y-%m-%d}" for day in sorted(failed))
         out.print(f"sem resposta do Google em {names}: rode de novo", style="yellow", highlight=False)
@@ -590,6 +755,8 @@ h1 .arrow{padding-inline:.2em;font-weight:400;color:var(--muted)}
 .tag{display:inline-block;margin-left:10px;padding:3px 9px;border-radius:999px;background:hsl(150 55% 88%);color:hsl(150 70% 22%);font-size:12px;font-weight:700;letter-spacing:0;vertical-align:middle}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .tag{background:hsl(150 40% 18%);color:hsl(150 60% 72%)}}
 :root[data-theme="dark"] .tag{background:hsl(150 40% 18%);color:hsl(150 60% 72%)}
+.total{margin:6px 0 0;color:var(--muted);font-size:12px}
+.leg{margin:18px 0 -10px;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
 .route{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;margin:18px 0 6px}
 .end b{display:block;font-size:22px;line-height:1.1;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
 .end span{color:var(--muted);font-size:12px;font-weight:600;letter-spacing:.06em}
@@ -658,16 +825,19 @@ const dmy=s=>dm(s)+'/'+s.slice(0,4);
 const at=s=>new Date(s+'T12:00:00');
 const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
 const longDate=s=>cap(at(s).toLocaleDateString('pt-BR',{weekday:'long',day:'numeric',month:'long'}));
+const shortDate=s=>cap(at(s).toLocaleDateString('pt-BR',{weekday:'short',day:'numeric',month:'short'}));
 const reveal=()=>$('detail').scrollIntoView?.({block:'nearest',behavior:matchMedia('(prefers-reduced-motion:reduce)').matches?'auto':'smooth'});
 const stopsText=f=>f.stops?f.stops+(f.stops>1?' escalas':' escala')+' · '+f.via.join(', '):'voo direto';
 const by=new Map(F.map(f=>[f.date,f]));
 const lo=Math.min(...F.map(f=>f.price)),hi=Math.max(...F.map(f=>f.price));
 const hue=p=>{const t=hi===lo?0:(p-lo)/(hi-lo);return Math.round(t<.5?150-105*(t/.5):45-37*((t-.5)/.5))};
+// round trip: each fare has a `return` leg; a group's or a round trip's price is the total
+const RT=F.some(f=>f.return),P=D.passengers,group=P.adults+P.children+P.infants>1,kids=P.children+P.infants>0;
 
-$('route').append(D.origins.join(', '),h('span','arrow','→'),D.destinations.join(', '));
-document.title=D.origins.join(',')+' → '+D.destinations.join(',')+' · '+D.cabin+' · busca-voo';
+$('route').append(D.origins.join(', '),h('span','arrow',RT?'⇄':'→'),D.destinations.join(', '));
+document.title=D.origins.join(',')+(RT?' ⇄ ':' → ')+D.destinations.join(',')+' · '+D.cabin+' · busca-voo';
 $('sub').textContent=F.length+' de '+D.total_days+' datas com voo · '+dmy(D.first)+' a '+dmy(D.last)+' · gerado em '+D.generated;
-for(const t of [D.cabin,D.limit,D.currency])$('chips').append(h('span','chip',t));
+for(const t of [D.trip,D.cabin,D.limit,D.party,D.currency])$('chips').append(h('span','chip',t));
 
 // one grid per month in the searched range
 const cells=[];
@@ -683,9 +853,10 @@ for(let y=first.getFullYear(),m=first.getMonth();y<last.getFullYear()||(y===last
     const f=by.get(key),inRange=key>=D.first&&key<=D.last;
     if(!f){grid.append(h('div','empty'+(inRange?' none':''),String(d),inRange?' · sem voo':''));continue}
     const b=h('button','cell'+(f.price===lo?' best':''),
-      h('span','n',String(d)),h('span','p',num(f.price)),h('span','m',dur(f.duration)+' · '+(f.stops?f.stops+' esc.':'direto')));
+      h('span','n',String(d)),h('span','p',num(f.price)),
+      h('span','m',f.return?'volta '+dm(f.return.date):dur(f.duration)+' · '+(f.stops?f.stops+' esc.':'direto')));
     b.type='button';b.style.setProperty('--h',hue(f.price));b.setAttribute('aria-pressed','false');
-    b.setAttribute('aria-label',longDate(f.date)+', '+money(f.price)+', '+dur(f.duration)+', '+stopsText(f));
+    b.setAttribute('aria-label',longDate(f.date)+(f.return?', volta '+longDate(f.return.date):'')+', '+money(f.price)+', '+dur(f.duration)+', '+stopsText(f));
     b.addEventListener('click',()=>{select(f);reveal()});
     cells.push([f,b]);grid.append(b);
   }
@@ -694,25 +865,32 @@ for(let y=first.getFullYear(),m=first.getMonth();y<last.getFullYear()||(y===last
 $('cal').append(h('div','legend',h('span',null,num(lo)),h('span','ramp'),h('span',null,num(hi)),
   h('span',null,h('span','dot'),'menor preço do período')));
 
+// one direction: departure, a line with a dot per stop, arrival
+const leg=l=>{
+  const dots=h('span','dots');for(let i=0;i<l.stops;i++)dots.append(h('i'));
+  return h('div','route',
+    h('div','end',h('b',null,l.dep),h('span',null,l.from)),
+    h('div','line',dots,h('span','dur',dur(l.duration)),h('small',null,stopsText(l))),
+    h('div','end r',h('b',null,l.arr,l.arr_plus?h('sup',null,'+'+l.arr_plus):null),h('span',null,l.to)));
+};
+
 function select(f){
   for(const[g,b]of cells)b.setAttribute('aria-pressed',String(g===f));
-  const det=$('detail');
+  const legs=f.return?[f,f.return]:[f];
   const book=h('a','cta','Reservar no Google Flights ↗');book.href=f.booking_url;book.target='_blank';book.rel='noopener';
-  const all=h('a','alt','Ver todos os voos desse dia ↗');all.href=f.search_url;all.target='_blank';all.rel='noopener';
-  const dots=h('span','dots');for(let i=0;i<f.stops;i++)dots.append(h('i'));
-  det.replaceChildren(
-    h('p','when','Data escolhida'),
-    h('h3',null,longDate(f.date)),
+  const all=h('a','alt',f.return?'Ver todos os voos dessas datas ↗':'Ver todos os voos desse dia ↗');all.href=f.search_url;all.target='_blank';all.rel='noopener';
+  $('detail').replaceChildren(...[
+    h('p','when',f.return?'Ida e volta escolhida':'Data escolhida'),
+    h('h3',null,f.return?shortDate(f.date)+' → '+shortDate(f.return.date):longDate(f.date)),
     h('p','price',money(f.price),f.price===lo?h('span','tag','menor preço'):null),
-    h('div','route',
-      h('div','end',h('b',null,f.dep),h('span',null,f.from)),
-      h('div','line',dots,h('span','dur',dur(f.duration)),h('small',null,stopsText(f))),
-      h('div','end r',h('b',null,f.arr,f.arr_plus?h('sup',null,'+'+f.arr_plus):null),h('span',null,f.to))),
+    f.return||group?h('p','total','total · '+D.party+(f.return?' · ida e volta':'')):null,
+    ...legs.flatMap((l,i)=>[f.return?h('p','leg',(i?'Volta · ':'Ida · ')+shortDate(l.date)):null,leg(l)]),
     h('dl','facts',
-      h('dt',null,'Companhia'),h('dd',null,f.airlines.join(' + ')),
-      h('dt',null,'Voos'),h('dd','mono',f.flights.join(' · ')),
-      h('dt',null,'Classe'),h('dd',null,D.cabin)),
-    book,all);
+      h('dt',null,'Companhia'),h('dd',null,[...new Set(legs.flatMap(l=>l.airlines))].join(' + ')),
+      h('dt',null,'Voos'),h('dd','mono',legs.flatMap(l=>l.flights).join(' · ')),
+      h('dt',null,'Classe'),h('dd',null,D.cabin),
+      h('dt',null,'Passageiros'),h('dd',null,D.party)),
+    book,all].filter(Boolean));
 }
 
 // cheapest dates as quick jumps
@@ -724,7 +902,9 @@ function select(f){
 
 select([...F].sort((a,b)=>a.price-b.price||a.duration-b.duration||a.date.localeCompare(b.date))[0]);
 
-$('foot').append('Cada dia mostra o voo mais barato abaixo do limite. Preços do Google Flights: '+D.cabin+', 1 adulto, só ida. Mudam até a compra, então confira na página de reserva.');
+$('foot').append('Cada dia mostra '+(RT?'a ida e volta mais barata que sai nele':'o voo mais barato')+' abaixo do limite. Preços do Google Flights: '
+  +D.cabin+', '+D.party+', '+D.trip+(RT||group?', valor total':'')+'. Mudam até a compra, então confira na página de reserva.');
+if(kids)$('foot').append(h('span','warn',' Com criança ou bebê o Google mostra menos voos (às vezes nenhum, sobretudo em ida e volta e em executiva) e pode faltar o mais barato: compare com uma busca só de adultos, ou só de ida.'));
 if(D.failed.length)$('foot').append(h('span','warn',' Sem resposta do Google em '+D.failed.map(dm).join(', ')+': rode de novo.'));
 })();
 </script>
