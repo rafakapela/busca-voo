@@ -24,7 +24,7 @@ $ busca-voo CNF MCO 2027-02-01 2027-02-07
 
 > **The interface is in Portuguese.** In the table: *Data* = date, *Dia* = weekday, *Preço* = price, *Duração* = duration, *Escalas* = stops (`direto` = nonstop, `1 · CMN` = one stop in Casablanca), *Companhia* = airline, *econômica* = economy class (*executiva* = business class), *abaixo de 16h* = under 16 hours. On round trips and for several passengers: *ida e volta* = round trip, *Ida* / *Volta* = outbound / return, *Total* = the whole trip for every passenger, *adultos* / *crianças* / *bebês* = adults / children / infants.
 
-In the terminal the lowest price is shown in bold green and a little airplane animation runs while it searches. With `--export html` you get a calendar page, one color per price, with a **Reservar no Google Flights** (book on Google Flights) button for the day you pick.
+In the terminal the lowest price is shown in bold green, and a colorful pixel-art animation plays while it searches: a plane flying into the sunset, with a hot-air balloon drifting by for every date searched (`--anim noite` for a night flight over a city, `--anim aurora` for the northern lights). With `--export html` you get a calendar page, one color per price, with a **Reservar no Google Flights** (book on Google Flights) button for the day you pick.
 
 ## Install
 
@@ -100,6 +100,7 @@ busca-voo GRU LIS 2027-03 --export html         # booking-link page, opens in yo
 busca-voo GRU LIS 2027-03-10 --return 2027-03-20   # round trip: out on the 10th, back on the 20th
 busca-voo GRU LIS 2027-03 --return 10              # 10-day round trips, leaving any day of March
 busca-voo GRU LIS 2027-03 --adults 2 --children 1  # total price for 2 adults and 1 child
+busca-voo GRU LIS 2027-03 --anim noite             # night-flight animation (or aurora, or off)
 ```
 
 | Argument | What it is |
@@ -114,6 +115,7 @@ busca-voo GRU LIS 2027-03 --adults 2 --children 1  # total price for 2 adults an
 | `--order` | `date` (default) or `price` |
 | `--export html` | Writes a page and opens it in your browser (Chrome when available, otherwise the default one) |
 | `--export json` | Prints the results as JSON instead of the table: every date, plus booking links for the 5 cheapest. Meant for scripts and for Claude |
+| `--anim` | The animation while it searches: `aviao` (default: a plane at sunset, a hot-air balloon per date), `noite` (night flight over a city, a shooting star per date), `aurora` (northern lights over mountains, a paper lantern per date) or `off` (only the progress line). It is drawn on stderr, only on a color terminal, and disappears when the results come |
 
 `ida` ("outbound") and `volta` ("return") are shortcuts for the author's own routes (`CNF→MCO` and `MCO→CNF`). Replace them with yours at the top of the script (see [Customize](#customize)).
 
@@ -161,6 +163,7 @@ Everything is in a single file, [`busca-voo.py`](busca-voo.py):
 - **The `ida` / `volta` shortcuts:** the `ALIASES` dictionary at the top.
 - **Airline names:** the `AIRLINES` dictionary (IATA code → name). Carriers that are not in it are shown by their code.
 - **The look of the HTML page:** the `HTML_TEMPLATE` constant at the end of the file.
+- **The animation:** each scene is a class listed in `SCENES` (`Sunset`, `Night`, `Aurora`) that paints a 60x16 pixel canvas on every frame; a terminal cell shows two pixels with the `▀` half block. The plane is the `PLANE_SPRITE` drawing, one letter per pixel.
 
 To run from a clone: `git clone https://github.com/rafakapela/busca-voo && ./busca-voo/busca-voo.py --help`.
 

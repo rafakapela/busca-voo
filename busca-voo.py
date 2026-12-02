@@ -15,6 +15,7 @@
     busca-voo CNF MCO 2027-01-10 --return 2027-01-20       # round trip on two exact dates
     busca-voo CNF MCO 2027-01 --return 10                  # 10-day round trips leaving any day of January
     busca-voo CNF MCO 2027-01 --adults 2 --children 1      # total price for the whole party
+    busca-voo CNF MCO 2027-01 --anim noite                 # another animation: noite, aurora, or off
 
 `fli dates` has no max-duration flag and only returns prices, so each date is searched with
 SearchFlights (one Google page per date, the same cost as `fli dates`) and the cheapest
@@ -29,7 +30,9 @@ import argparse
 import calendar
 import json
 import logging
+import math
 import os
+import random
 import re
 import signal
 import subprocess
@@ -38,6 +41,8 @@ import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote
@@ -56,8 +61,11 @@ from fli.models import (
 )
 from fli.search import SearchFlights
 from rich import box
+from rich.color import Color
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.live import Live
+from rich.segment import Segment
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
@@ -95,7 +103,8 @@ EXAMPLES = """exemplos:
   busca-voo CNF LIS 2027-03-01 --class BUSINESS        (executiva; o padrão é econômica)
   busca-voo CNF MCO 2027-01-10 --return 2027-01-20     (ida e volta: sai dia 10, volta dia 20)
   busca-voo CNF MCO 2027-01 --return 10                (ida e volta: cada dia de janeiro, volta 10 dias depois)
-  busca-voo CNF MCO 2027-01 --adults 2 --children 1    (preço total para 2 adultos e 1 criança)"""
+  busca-voo CNF MCO 2027-01 --adults 2 --children 1    (preço total para 2 adultos e 1 criança)
+  busca-voo CNF MCO 2027-01 --anim noite               (outra animação: noite, aurora; off desliga)"""
 KIDS_NOTE = (  # Google prices children and infants in the browser: its page often carries few rows, or none
     "com criança ou bebê o Google mostra menos voos (às vezes nenhum, sobretudo em ida e volta e em "
     "executiva) e pode faltar o mais barato: compare com uma busca só de adultos, ou só de ida"
@@ -156,11 +165,6 @@ PHASES = (
     "comparando tarifas",
 )
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-PLANE = ("        \\   \\\\", ".  . - -=====[]==>>", "        /   //")
-SKY = (  # (pattern scrolled leftwards, columns per second), drawn above and below the plane
-    ("  .     ·       .    ·        .      ·    .       ·   ", 5),
-    ("   -      --        -    ---      -        --     -   ", 22),
-)
 
 
 class Fare(NamedTuple):
@@ -177,42 +181,363 @@ class Fare(NamedTuple):
         return sum(flight.duration for flight in self.trip)
 
 
-def paint(row: list, x: int, text: str, style: str) -> None:
-    """Write `text` (spaces included, so it hides what is behind) into a canvas row, clipped."""
-    for i, char in enumerate(text):
-        if 0 <= x + i < len(row):
-            row[x + i] = (char, style)
+# Terminal animation (stderr, terminals only): a pixel-art scene redrawn on every refresh. Each terminal cell shows
+# two stacked pixels through a half block ("▀": its colour is the upper pixel, its background the lower one), and
+# rich turns the RGB colours into 256 colours on terminals without truecolor. Everything moves as a function of the
+# time since the start, so a slow frame never makes anything jump.
+Rgb = tuple[int, int, int]
+SCENE_WIDTH = 60  # pixels at most: a narrower terminal gets a narrower scene
+SCENE_HEIGHT = 16  # pixels: 8 terminal rows
+SPAWN_GAP = 0.45  # seconds between two date sprites, so a burst of finished dates comes in a line
+TRAIL_SPEED = 18  # pixels per second the contrail streams back
+TRAIL_LIFE = 1.7  # seconds a bit of contrail lasts
+PLANE_SPRITE = (  # 18x7 pixels, facing right; "." is transparent
+    "RR................",
+    "RRR...............",
+    "RRRwwwwwwwwwww....",
+    ".BBKBKBKBKBKBKBCC.",
+    ".rRRRRRRRRRRRRRRBB",
+    "..SSSSSSSSSSSSSSS.",
+    "......GGGGEEe.....",
+)
+STROBE, BEACON, WINGTIP, EXHAUST = (0, 0), (8, 1), (6, 6), (9, 6)  # spots on the sprite
+DAY_PLANE = {
+    "w": (255, 255, 255), "B": (232, 237, 246), "S": (176, 187, 210), "R": (236, 72, 92), "r": (172, 40, 66),
+    "K": (50, 76, 122), "C": (118, 196, 252), "G": (148, 160, 188), "E": (224, 230, 242), "e": (40, 44, 62),
+}
+NIGHT_PLANE = {  # moonlit, with the cabin lights on
+    "w": (150, 158, 196), "B": (104, 112, 150), "S": (62, 68, 104), "R": (150, 52, 82), "r": (100, 32, 58),
+    "K": (255, 214, 120), "C": (130, 170, 240), "G": (80, 88, 122), "E": (110, 118, 156), "e": (20, 22, 36),
+}
+BALLOON = (".bab.", "ababa", "ababa", ".bab.", "..k..", "..c..")  # 5x6 hot-air balloon
+BALLOON_COLOURS = (
+    ((236, 64, 72), (255, 206, 84)),
+    ((64, 132, 236), (244, 244, 252)),
+    ((70, 196, 120), (255, 226, 96)),
+    ((156, 92, 220), (255, 150, 200)),
+    ((255, 140, 56), (60, 196, 200)),
+)
+STAR_WRAP = SCENE_WIDTH + 4  # stars scroll round a strip a little wider than the widest scene
+STAR_LAYERS = ((1.2, 0.45), (3.0, 0.7), (6.5, 1.0))  # (pixels per second, brightness): nearer stars pass faster
+STAR_COLOURS = ((255, 255, 255), (200, 220, 255), (255, 240, 200))
+CITY_LIGHTS = ((255, 210, 120), (255, 160, 90), (240, 240, 255), (255, 120, 150))
+
+
+def blend(a: Rgb, b: Rgb, amount: float) -> Rgb:
+    """Mix two colours: amount 0 gives `a`, 1 gives `b`."""
+    return (
+        int(a[0] + (b[0] - a[0]) * amount),
+        int(a[1] + (b[1] - a[1]) * amount),
+        int(a[2] + (b[2] - a[2]) * amount),
+    )
+
+
+def gradient(*stops: tuple[int, Rgb]) -> list[Rgb]:
+    """One colour per pixel row, blended between (row, colour) stops; the last stop is the bottom row."""
+    colours = []
+    for y in range(SCENE_HEIGHT):
+        (y0, c0), (y1, c1) = next((a, b) for a, b in zip(stops, stops[1:]) if y <= b[0])
+        colours.append(blend(c0, c1, max(0.0, (y - y0) / (y1 - y0))))
+    return colours
+
+
+def noise(n: int) -> int:
+    """A repeatable pseudo-random 32-bit number for an integer."""
+    n = (n * 2654435761) & 0xFFFFFFFF
+    return ((n ^ (n >> 15)) * 2246822519) & 0xFFFFFFFF
+
+
+@lru_cache(maxsize=8192)
+def cell_style(top: Rgb, bottom: Rgb) -> Style:
+    return Style(color=Color.from_rgb(*top), bgcolor=Color.from_rgb(*bottom))
+
+
+class Canvas:
+    """A grid of RGB pixels, painted back to front."""
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self.pixels: list[list[Rgb]] = []
+
+    def sky(self, colours: list[Rgb]) -> None:
+        """The background: one colour per row."""
+        self.pixels = [[colour] * self.width for colour in colours]
+
+    def dot(self, x: float, y: float, colour: Rgb, alpha: float = 1.0) -> None:
+        x, y = math.floor(x), math.floor(y)  # floor, not int(): int(-0.5) is 0
+        if 0 <= x < self.width and 0 <= y < SCENE_HEIGHT and alpha > 0.01:
+            self.pixels[y][x] = colour if alpha >= 1 else blend(self.pixels[y][x], colour, alpha)
+
+    def soft_dot(self, x: float, y: float, colour: Rgb, alpha: float) -> None:
+        """A dot at a fractional row, shared between the two rows it falls on."""
+        below = y - math.floor(y)
+        self.dot(x, y, colour, alpha * (1 - below))
+        self.dot(x, y + 1, colour, alpha * below)
+
+    def disc(self, cx: float, cy: float, radius: float, colour: Rgb, alpha: float = 1.0, soft: bool = False) -> None:
+        """A filled circle; a soft one fades out from its centre (glows and halos)."""
+        for y in range(math.floor(cy - radius), math.ceil(cy + radius) + 1):
+            for x in range(math.floor(cx - radius), math.ceil(cx + radius) + 1):
+                d = math.hypot(x + 0.5 - cx, y + 0.5 - cy) / radius
+                if d < 1:
+                    self.dot(x, y, colour, alpha * (1 - d) ** 2 if soft else alpha)
+
+    def sprite(self, x: int, y: int, rows: tuple[str, ...], palette: dict[str, Rgb]) -> None:
+        for dy, row in enumerate(rows):
+            for dx, key in enumerate(row):
+                if key != ".":
+                    self.dot(x + dx, y + dy, palette[key])
+
+    def segments(self) -> RenderResult:
+        for y in range(0, SCENE_HEIGHT, 2):
+            for (top, bottom), run in groupby(zip(self.pixels[y], self.pixels[y + 1])):
+                yield Segment("▀" * sum(1 for _ in run), cell_style(top, bottom))
+            yield Segment.line()
+
+
+def bank(
+    canvas: Canvas,
+    shift: float,
+    scale: float,
+    base: float,
+    height: float,
+    colours: tuple[Rgb, Rgb, Rgb],
+    shape: str = "rolling",
+    bottom: int = SCENE_HEIGHT,
+    crest: float = SCENE_HEIGHT,
+    alpha: float = 1.0,
+) -> None:
+    """Clouds or mountains, `shift` pixels scrolled to the left: each column rises up to `height` above row `base`
+    and is filled down to row `bottom`. colours: the top edge (only where it rises above row `crest`: snow on the
+    peaks), the body and the foot."""
+    edge, body, foot = colours
+    for x in range(canvas.width):
+        s = (x + shift) / scale
+        if shape == "puffy":
+            wave = 0.65 * abs(math.sin(s)) + 0.35 * abs(math.sin(1.9 * s + 0.7))
+        elif shape == "peaks":
+            wave = 0.6 * (1 - abs(s % 2 - 1)) + 0.4 * (1 - abs((1.7 * s + 0.3) % 2 - 1))
+        elif shape == "patchy":  # separate clouds, with sky between them
+            wave = max(0.0, math.sin(s) + 0.5 * math.sin(2.1 * s + 1.3) - 0.6) / 0.9
+        else:
+            wave = 0.5 + 0.35 * math.sin(s) + 0.15 * math.sin(2.3 * s + 1)
+        top = round(base - height * wave)
+        for y in range(max(top, 0), bottom):
+            colour = edge if y == top and top < crest else blend(body, foot, min(1.0, (y - top) / 4))
+            canvas.dot(x, y, colour, alpha)
+
+
+def make_stars(rng: random.Random, count: int, rows: int) -> list[tuple[float, float, int, float, Rgb]]:
+    """(x, y, layer, twinkle phase, colour) for each star."""
+    return [
+        (rng.uniform(0, STAR_WRAP), rng.uniform(0, rows), rng.choice((0, 0, 0, 1, 1, 2)), rng.uniform(0, 7),
+         rng.choice(STAR_COLOURS))
+        for _ in range(count)
+    ]
+
+
+def draw_stars(canvas: Canvas, stars: list, t: float, pace: float = 1.0) -> None:
+    for x, y, layer, phase, colour in stars:
+        speed, brightness = STAR_LAYERS[layer]
+        canvas.dot((x - t * speed * pace) % STAR_WRAP, y, colour, brightness * (0.6 + 0.4 * math.sin(t * 2.6 + phase)))
+
+
+class Scene:
+    """What every scene shares: the plane with its contrail and blinking lights, and one sprite per date done."""
+
+    palette = DAY_PLANE
+    night = False  # glowing lights
+    trail: tuple[Rgb, float] = ((255, 255, 255), 0.85)  # contrail colour and opacity
+
+    def __init__(self) -> None:
+        self.rng = random.Random(7)
+        self.flyers: list[list[float]] = []  # the date sprites on screen, each from its launch time on
+        self.seen = self.queued = self.launched = 0
+        self.last_launch = -SPAWN_GAP
+
+    def launch(self, t: float, done: int) -> bool:
+        """Whether a date sprite starts now: one per date done, at most one every SPAWN_GAP seconds."""
+        self.queued += done - self.seen
+        self.seen = done
+        if self.queued and t - self.last_launch >= SPAWN_GAP:
+            self.queued -= 1
+            self.launched += 1
+            self.last_launch = t
+            return True
+        return False
+
+    @staticmethod
+    def plane_x(width: int, t: float) -> float:
+        return width * 0.22 + 1.5 * math.sin(t * 0.7)  # drifts a little back and forth
+
+    @staticmethod
+    def plane_y(t: float) -> float:
+        return 3.5 + 0.5 * math.sin(t * 2.4)  # the sprite rounds it: a one-pixel bob
+
+    def fly(self, canvas: Canvas, t: float) -> None:
+        """The contrail, then the plane and its lights."""
+        colour, opacity = self.trail
+        for step in range(1, int(TRAIL_SPEED * TRAIL_LIFE)):
+            age = step / TRAIL_SPEED  # one puff per pixel travelled, however fast the frames come
+            x = self.plane_x(canvas.width, t - age) + EXHAUST[0] - step
+            y = self.plane_y(t - age) + EXHAUST[1]
+            fade = opacity * (1 - age / TRAIL_LIFE) ** 1.5
+            canvas.soft_dot(x, y, colour, fade)
+            canvas.soft_dot(x, y - 1, colour, fade * min(0.5, age))  # it spreads as it ages
+        x, y = math.floor(self.plane_x(canvas.width, t)), round(self.plane_y(t))
+        canvas.sprite(x, y, PLANE_SPRITE, self.palette)
+        beat = t % 1.2
+        self.light(canvas, x + BEACON[0], y + BEACON[1], (255, 60, 60), beat < 0.15)
+        self.light(canvas, x + WINGTIP[0], y + WINGTIP[1], (60, 255, 120), 0.6 <= beat < 0.75)
+        self.light(canvas, x + STROBE[0], y + STROBE[1], (255, 255, 255), 0.3 <= beat < 0.35 or 0.42 <= beat < 0.47)
+
+    def light(self, canvas: Canvas, x: int, y: int, colour: Rgb, on: bool) -> None:
+        if on:
+            if self.night:
+                canvas.disc(x + 0.5, y + 0.5, 2.5, colour, 0.55, soft=True)
+            canvas.dot(x, y, colour)
+
+
+class Sunset(Scene):
+    """The default: flying into the sunset above the clouds; each date done lets a hot-air balloon drift by."""
+
+    SKY = gradient((0, (30, 62, 156)), (8, (96, 140, 222)), (12, (240, 170, 146)), (15, (250, 132, 124)))
+
+    def draw(self, canvas: Canvas, t: float, done: int) -> None:
+        w = canvas.width
+        canvas.sky(self.SKY)
+        sun_x, sun_y = w * 0.8, 9.0
+        canvas.disc(sun_x, sun_y, 9, (255, 186, 110), 0.75, soft=True)
+        canvas.disc(sun_x, sun_y, 2.6, (255, 236, 160))
+        shine = 0.55 * (0.5 + 0.5 * math.sin(t * 3))
+        for d in (3, 4, 5):  # rays, pulsing
+            for dx, dy in ((d, 0), (-d, 0), (0, -d)):
+                canvas.dot(sun_x + dx, sun_y + dy, (255, 244, 200), shine * (1 - (d - 3) / 3))
+        bank(canvas, t * 5, 5, 10, 2, ((255, 206, 204), (238, 164, 186), (238, 164, 186)), "patchy", 10, alpha=0.8)
+        bank(canvas, t * 8, 7, 13.2, 2.2, ((252, 196, 206), (222, 158, 192), (200, 140, 186)))
+        if self.launch(t, done):  # three lanes, so a line of balloons doesn't pile up
+            height = 0.5 + 2.4 * (self.launched % 3) + self.rng.uniform(-0.4, 0.4)
+            self.flyers.append([t, height, self.rng.uniform(9, 11), self.launched])
+        for t0, height, speed, n in self.flyers:
+            age = t - t0
+            a, b = BALLOON_COLOURS[int(n) % len(BALLOON_COLOURS)]
+            palette = {"a": a, "b": b, "k": (96, 70, 64), "c": (150, 96, 58)}
+            canvas.sprite(math.floor(w + 1 - speed * age), round(height + 0.8 * math.sin(age * 1.8)), BALLOON, palette)
+        self.flyers = [f for f in self.flyers if w + 1 - f[2] * (t - f[0]) > -6]
+        bank(canvas, t * 22, 5, 16.2, 4, ((255, 248, 242), (250, 222, 230), (232, 192, 214)), "puffy")
+        self.fly(canvas, t)
+
+
+class Night(Scene):
+    """A night flight under the stars and a crescent moon, above a city; each date done is a shooting star."""
+
+    SKY = gradient((0, (6, 8, 28)), (10, (22, 24, 64)), (15, (64, 42, 88)))
+    MOON = (250, 244, 220)
+    palette, night, trail = NIGHT_PLANE, True, ((190, 200, 255), 0.4)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stars = make_stars(random.Random(11), 46, 12)
+
+    def draw(self, canvas: Canvas, t: float, done: int) -> None:
+        w = canvas.width
+        canvas.sky(self.SKY)
+        draw_stars(canvas, self.stars, t)
+        mx, my = w * 0.8, 3.8
+        canvas.disc(mx, my, 7, (170, 190, 255), 0.35, soft=True)
+        for y in range(8):  # the moon's disc minus a shifted one: a crescent
+            for x in range(math.floor(mx) - 3, math.floor(mx) + 4):
+                if math.hypot(x + 0.5 - mx, y + 0.5 - my) < 2.8 and math.hypot(x - 0.8 - mx, y + 1.1 - my) > 2.4:
+                    canvas.dot(x, y, self.MOON)
+        if self.launch(t, done):
+            self.flyers.append([t, self.rng.uniform(w * 0.4, w + 8), self.rng.uniform(-1, 3)])
+        for t0, x0, y0 in self.flyers:
+            age = t - t0
+            fade = min(1.0, 1.5 * (1 - age))
+            for i in range(10):  # the head, then its tail
+                x, y = x0 - 50 * age + i, y0 + 17 * age - i / 3
+                canvas.dot(x, y, blend((255, 255, 255), (130, 180, 255), i / 10), fade * (1 - i / 10))
+        self.flyers = [f for f in self.flyers if t - f[0] < 1]
+        for x in range(w):  # the city: a warm haze over a skyline with lit windows
+            canvas.dot(x, 11, (150, 80, 100), 0.08)
+            canvas.dot(x, 12, (150, 80, 100), 0.16)
+            k = math.floor(x + t * 6)
+            lot = noise(k // 4)
+            for y in range(SCENE_HEIGHT - (0 if lot % 6 == 0 else 1 + lot % 4), SCENE_HEIGHT):
+                window = noise(k * 16 + y)
+                if window % 3:
+                    canvas.dot(x, y, (18, 16, 38))
+                else:
+                    glow = 0.7 + 0.3 * math.sin(t * 4 + window % 11)
+                    canvas.dot(x, y, CITY_LIGHTS[(window >> 4) % len(CITY_LIGHTS)], glow)
+        bank(canvas, t * 11, 6, 11, 3, ((116, 124, 176), (50, 54, 98), (42, 44, 84)), "patchy", 11, alpha=0.95)
+        self.fly(canvas, t)
+
+
+class Aurora(Scene):
+    """Northern lights over snowy mountains; each date done sends a paper lantern up."""
+
+    SKY = gradient((0, (4, 8, 26)), (10, (10, 30, 56)), (15, (22, 48, 78)))
+    palette, night, trail = NIGHT_PLANE, True, ((200, 236, 255), 0.35)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stars = make_stars(random.Random(5), 30, 9)
+
+    def draw(self, canvas: Canvas, t: float, done: int) -> None:
+        w = canvas.width
+        canvas.sky(self.SKY)
+        draw_stars(canvas, self.stars, t, pace=0.5)
+        for x in range(w):  # folded curtains of light, green at the hem and violet on top, with rays
+            xs = x + t * 2
+            fold = math.sin(xs * 0.19 + 1.7 * math.sin(t * 0.6 + xs * 0.045))
+            strength = max(0.0, 0.3 + 0.7 * fold) * (0.75 + 0.25 * math.sin(xs * 1.3 + t * 2))
+            hem = 7.5 + 1.5 * math.sin(xs * 0.09 + t * 0.5)
+            height = 3.5 + 3 * strength
+            for y in range(max(0, math.floor(hem - height)), math.floor(hem) + 1):
+                rise = min(1.0, (hem - y) / height)
+                canvas.dot(x, y, blend((80, 255, 160), (186, 90, 255), rise**1.3), strength * (0.95 - 0.6 * rise))
+        bank(canvas, t * 3, 7, 14, 6.5, ((220, 230, 250), (52, 68, 110), (40, 54, 92)), "peaks", crest=10)
+        if self.launch(t, done):
+            self.flyers.append([t, self.rng.uniform(w * 0.3, w)])
+        for t0, x0 in self.flyers:
+            age = t - t0
+            x, y = x0 - 5 * age, 13 - 2.6 * age
+            canvas.disc(x + 0.5, y + 1, 2.6, (255, 150, 70), 0.5, soft=True)
+            canvas.dot(x, y, (255, 226, 150))
+            canvas.dot(x, y + 1, (255, 140, 60))
+        self.flyers = [f for f in self.flyers if 13 - 2.6 * (t - f[0]) > -3]
+        bank(canvas, t * 10, 4, 16, 3, ((110, 126, 166), (22, 30, 56), (16, 22, 44)), "peaks", crest=13.5)
+        self.fly(canvas, t)
+
+
+SCENES = {"aviao": Sunset, "noite": Night, "aurora": Aurora}
 
 
 class FlyingPlane:
-    """Live renderable: a bobbing plane over scrolling air streaks, while the search runs."""
+    """Live renderable: an animated scene (none with --anim off) over a status line, while the search runs."""
 
-    def __init__(self, route: str, total: int) -> None:
+    def __init__(self, route: str, total: int, scene: str = "aviao") -> None:
         self.route = route
         self.total = total
         self.done = 0
+        self.scene = SCENES[scene]() if scene in SCENES else None
         self.started = time.monotonic()
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         elapsed = time.monotonic() - self.started
-        width = min(options.max_width, 60)
-        canvas = [[(" ", "")] * width for _ in range(5)]
-        for row, (pattern, speed) in zip((0, 4), SKY):
-            shift = int(elapsed * speed)
-            canvas[row] = [(pattern[(col + shift) % len(pattern)], "dim") for col in range(width)]
-        top = 1 + int(elapsed * 1.5) % 2  # bob one row up and down
-        for i, line in enumerate(PLANE):
-            paint(canvas[top + i], width // 6, line, "bold")
-        for row in canvas:
-            yield Text.assemble(*row)
+        if self.scene and console.color_system and not console.no_color:  # without colours it is just blocks
+            canvas = Canvas(min(options.max_width, SCENE_WIDTH))
+            self.scene.draw(canvas, elapsed, self.done)
+            yield from canvas.segments()
 
         spinner = SPINNER[int(elapsed * 12) % len(SPINNER)]
-        phase = PHASES[int(elapsed / 1.2) % len(PHASES)]
-        yield Text.assemble(
-            (f" {spinner} ", "yellow"),
-            (f"{phase}… ", "cyan"),
-            (f"{self.done}/{self.total} · {self.route} · {elapsed:.1f}s", "dim"),
-        )
+        phase = f"{PHASES[int(elapsed / 1.2) % len(PHASES)]}… "
+        counters = f"{self.done}/{self.total} · {self.route} · {elapsed:.1f}s"
+        parts = [(f" {spinner} ", "yellow"), (phase, "cyan"), (counters, "dim")]
+        if 3 + len(phase) + len(counters) > options.max_width:  # a narrow terminal loses the phrase first
+            del parts[1]
+        yield Text.assemble(*parts, no_wrap=True, overflow="ellipsis")  # never wraps: the live area keeps its height
 
 
 def parse_period(text: str) -> tuple[date, date]:
@@ -322,6 +647,13 @@ def parse_args() -> argparse.Namespace:
         choices=EXPORT_FORMATS,
         help="html = página com o link de reserva do Google Flights em cada data, aberta no "
         "navegador; json = imprime os resultados em JSON, sem tabela (para scripts e para o Claude)",
+    )
+    parser.add_argument(
+        "--anim",
+        choices=(*SCENES, "off"),
+        default="aviao",
+        help="animação no terminal durante a busca: aviao (pôr do sol), noite, aurora, ou off "
+        "(só a linha de progresso) (padrão: aviao)",
     )
     args = parser.parse_args()
     try:
@@ -660,7 +992,7 @@ def main() -> None:
     logging.getLogger("fli.search.flights").setLevel(logging.ERROR)  # its per-date warning: KIDS_NOTE once instead
 
     started = time.monotonic()
-    plane = FlyingPlane(route, len(days))
+    plane = FlyingPlane(route, len(days), args.anim)
     with Live(plane, console=err, transient=True, refresh_per_second=20) as live:
         signal.signal(signal.SIGINT, lambda *_: cancel(live, err))
         fares, failed = sweep(days, args, plane)
